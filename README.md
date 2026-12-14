@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/nimeetshah0/quint-verify/actions/workflows/ci.yml/badge.svg)](https://github.com/nimeetshah0/quint-verify/actions/workflows/ci.yml)
 
-Zero-repo-bloat **pre-PR I/O, state-machine, and concurrency verification** powered by [Quint](https://quint.sh)'s native Rust simulator. Complements [`lean-driven-development`](https://github.com/nimeetshah0/lean-driven-development): Lean proves pure single-step business logic spec-first, while `quint-verify` audits stateful/async I/O code post-implementation with zero checked-in `.qnt` files.
+Zero-repo-bloat **pre-PR stateful, async I/O, and concurrency verification** powered by [Quint](https://quint.sh)'s native Rust simulator. Complements [`lean-driven-development`](https://github.com/nimeetshah0/lean-driven-development): Lean proves pure single-step business logic spec-first, while `quint-verify` audits multi-step stateful flows (async `await` races, sync/seed jobs, derived tables, idempotent reruns, webhooks, caches) post-implementation with zero checked-in `.qnt` files.
 
 ## Pre-PR Audit Workflow
 
@@ -32,7 +32,7 @@ flowchart TD
 5. **Single-Pass + Per-Invariant Simulation & Decoded Timelines:** Runs a fast single-pass multi-invariant check on Quint's Java-free Rust backend; on any violation, falls back per-invariant, decodes ITF JSON (`#bigint`, `#map`, `#set`), and prints a step-by-step state-diff timeline.
 6. **Optional Exhaustive Check (`--exhaustive --verify-backend apalache|tlc|veil`):** Runs `quint verify` with Apalache (symbolic SMT), TLC (explicit-state, Java 17+), or Veil (Lean 4 transition-system verifier).
 7. **Optional Trace Export (`--export-traces <dir> --n-traces <N>`):** Exports passing `--mbt` ITF traces for replaying against a real test DB on high-stakes flows.
-8. **PR Summary (`--markdown`):** Prints a copy-pasteable audit table of action coverage, observations, and invariant statuses.
+8. **PR Summary & Commit Stamp (`--markdown` / `--json`):** Prints a copy-pasteable audit table of action coverage, observations, invariant statuses, and the audited `HEAD` git commit SHA so stale audits after late commits are obvious.
 
 ## Requirements
 

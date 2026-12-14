@@ -202,11 +202,11 @@ class TestQuintVerifyPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.2.0", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.2.1", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.2.0", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.2.1", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "scripts").exists())
         self.assertTrue(BIN.exists() and os.access(BIN, os.X_OK))
@@ -418,6 +418,37 @@ class TestQuintVerifyPlugin(unittest.TestCase):
             with mock.patch.object(qv, "resolve_java_binary", return_value=None):
                 rc = qv.cmd_check(args)
             self.assertNotEqual(rc, 0)
+
+    def test_stamps_git_commit_in_markdown_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "clean_queue.qnt"
+            spec.write_text(CLEAN_SPEC, encoding="utf-8")
+
+            # Inside a git repo: stamps short HEAD SHA in markdown & JSON
+            res_git = run_cmd(
+                [str(BIN), "check", str(spec), "--max-samples", "500", "--coverage-traces", "15", "--markdown"],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(res_git.returncode, 0, res_git.stderr + res_git.stdout)
+            self.assertIn("**Audited Commit:**", res_git.stdout)
+
+            res_git_json = run_cmd(
+                [str(BIN), "check", str(spec), "--max-samples", "500", "--coverage-traces", "15", "--json"],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(res_git_json.returncode, 0, res_git_json.stderr + res_git_json.stdout)
+            git_payload = json.loads(res_git_json.stdout)
+            self.assertIsInstance(git_payload["gitCommit"], str)
+            self.assertGreaterEqual(len(git_payload["gitCommit"]), 7)
+
+            # Outside a git repo: gitCommit is None and no Audited Commit line
+            res_nogit_json = run_cmd(
+                [str(BIN), "check", str(spec), "--max-samples", "500", "--coverage-traces", "15", "--json"],
+                cwd=Path(tmp),
+            )
+            self.assertEqual(res_nogit_json.returncode, 0, res_nogit_json.stderr + res_nogit_json.stdout)
+            nogit_payload = json.loads(res_nogit_json.stdout)
+            self.assertIsNone(nogit_payload["gitCommit"])
 
 
 if __name__ == "__main__":

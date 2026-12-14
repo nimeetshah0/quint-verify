@@ -54,6 +54,24 @@ def resolve_quint_binary(explicit: Optional[str] = None, probe_cwd: Optional[Pat
     return None
 
 
+def resolve_git_commit(cwd: Path) -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            sha = res.stdout.strip()
+            return sha or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def resolve_java_binary() -> Optional[str]:
     which_java = shutil.which("java")
     if not which_java:
@@ -95,6 +113,24 @@ def resolve_lean_binary() -> Optional[str]:
         seen.add(cand)
         if cand.exists() and os.access(cand, os.X_OK):
             return str(cand)
+    return None
+
+
+def resolve_git_commit(cwd: Path) -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            sha = res.stdout.strip()
+            return sha or None
+    except (OSError, subprocess.SubprocessError):
+        pass
     return None
 
 
@@ -581,6 +617,7 @@ def format_pr_markdown(
     exhaustive: bool,
     verify_backend: str = "apalache",
     obs_results: Optional[List[Dict[str, Any]]] = None,
+    git_commit: Optional[str] = None,
 ) -> str:
     cov_summary = ", ".join(f"`{k}`={v}" for k, v in action_counts.items()) or "none"
     dead_note = f"0 dead actions" if not dead_actions else f"{len(dead_actions)} dead ({', '.join(dead_actions)})"
@@ -589,13 +626,19 @@ def format_pr_markdown(
         "### Quint I/O & Concurrency Audit Summary",
         "",
         f"- **Model:** `{spec_label}`",
-        f"- **Simulation Config:** `{max_samples}` samples/invariant, `{max_steps}` max steps (`{cov_traces}` coverage traces)",
-        f"- **Action Coverage:** {dead_note} ({cov_summary})",
-        f"- **Exhaustive (`quint verify`):** {ex_note}",
-        "",
-        "| Invariant | Status | Notes |",
-        "| --- | --- | --- |",
     ]
+    if git_commit:
+        lines.append(f"- **Audited Commit:** `{git_commit}`")
+    lines.extend(
+        [
+            f"- **Simulation Config:** `{max_samples}` samples/invariant, `{max_steps}` max steps (`{cov_traces}` coverage traces)",
+            f"- **Action Coverage:** {dead_note} ({cov_summary})",
+            f"- **Exhaustive (`quint verify`):** {ex_note}",
+            "",
+            "| Invariant | Status | Notes |",
+            "| --- | --- | --- |",
+        ]
+    )
     for item in inv_results:
         status = "PASS" if item["ok"] else "VIOLATED"
         note = item.get("note", "0 violations")
@@ -941,11 +984,13 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"Exported {len(exported_files)} ITF trace(s) to {export_dir}", file=log_stream)
 
     elapsed = time.monotonic() - t0
+    git_commit = resolve_git_commit(Path.cwd())
 
     if json_mode:
         payload: Dict[str, Any] = {
             "ok": overall_ok,
             "spec": str(spec_path),
+            "gitCommit": git_commit,
             "elapsedSeconds": round(elapsed, 3),
             "actionCounts": action_counts,
             "deadActions": dead_actions,
@@ -976,6 +1021,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                     exhaustive=bool(args.exhaustive),
                     verify_backend=args.verify_backend,
                     obs_results=obs_results,
+                    git_commit=git_commit,
                 )
             )
 
