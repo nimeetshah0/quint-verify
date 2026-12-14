@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Manifests, CLI, Quint Audit & Trace Replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Quint CLI
+        run: npm install -g @informalsystems/quint && quint --version
+
+      - name: Check shell script syntax
+        run: bash -n bin/quint-verify && bash -n skills/quint-verify/scripts/quint-verify
+
+      - name: Run Quint Verify test suite
+        run: python3 -m unittest discover -s tests -v

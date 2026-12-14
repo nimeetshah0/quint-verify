@@ -1,0 +1,21 @@
+{
+  "name": "quint-verify",
+  "interface": {
+    "displayName": "Quint Verify"
+  },
+  "plugins": [
+    {
+      "name": "quint-verify",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development",
+      "description": "Pre-PR Quint I/O, state-machine, and concurrency verification for async code, caches, webhooks, and multi-actor races."
+    }
+  ]
+}

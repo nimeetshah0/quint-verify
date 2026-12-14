@@ -1,0 +1,6 @@
+{
+  "name": "quint-verify",
+  "version": "0.1.0",
+  "description": "Pre-PR Quint I/O, state-machine, and concurrency verification for async code, caches, webhooks, and multi-actor races.",
+  "skills": "./skills/"
+}

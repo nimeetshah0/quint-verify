@@ -1,0 +1,18 @@
+{
+  "name": "quint-verify",
+  "displayName": "Quint Verify",
+  "version": "0.1.0",
+  "description": "Pre-PR Quint I/O, state-machine, and concurrency verification for async code, caches, webhooks, and multi-actor races.",
+  "author": {
+    "name": "Nimeet Shah",
+    "url": "https://github.com/nimeetshah0"
+  },
+  "homepage": "https://github.com/nimeetshah0/quint-verify",
+  "repository": "https://github.com/nimeetshah0/quint-verify",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit this async I/O or webhook flow with Quint before opening a PR",
+    "Check my cache sync and auth state transitions for race conditions using quint-verify",
+    "Model multi-tab or multi-worker concurrency interleavings in Quint and reproduce any bugs live"
+  ]
+}

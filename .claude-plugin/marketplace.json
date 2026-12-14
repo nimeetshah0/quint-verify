@@ -1,0 +1,15 @@
+{
+  "name": "quint-verify",
+  "owner": {
+    "name": "Nimeet Shah"
+  },
+  "plugins": [
+    {
+      "name": "quint-verify",
+      "source": "./",
+      "description": "Pre-PR Quint I/O, state-machine, and concurrency verification for async code, caches, webhooks, and multi-actor races.",
+      "version": "0.1.0",
+      "category": "development"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "quint-verify",
+  "version": "0.1.0",
+  "description": "Pre-PR Quint I/O, state-machine, and concurrency verification for async code, caches, webhooks, and multi-actor races.",
+  "author": {
+    "name": "Nimeet Shah",
+    "url": "https://github.com/nimeetshah0"
+  },
+  "homepage": "https://github.com/nimeetshah0/quint-verify",
+  "repository": "https://github.com/nimeetshah0/quint-verify",
+  "license": "MIT",
+  "keywords": ["quint", "tla", "formal-verification", "concurrency", "async", "io"]
+}
