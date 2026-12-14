@@ -25,12 +25,14 @@ flowchart TD
 
 ## What `quint-verify check` Does
 
-1. **Static Anti-Cheat Audit:** Parses `<spec.qnt>`, verifies state `var` declarations exist, auto-discovers (or validates `--invariants`), and rejects trivial invariants (`true`, `x == x`, or constant expressions that don't reference state `var`s).
+1. **Static Anti-Cheat Audit:** Parses `<spec.qnt>`, verifies state `var` declarations exist, auto-discovers native `invariant` / `observation` declarations (or non-pure `val` invariants for backwards compatibility), and rejects trivial checks (`true`, `x == x`, or constant expressions referencing no state `var`s).
 2. **Typecheck (`quint typecheck`):** Catches type and effect errors before simulation.
 3. **Dead-Action Coverage Check:** Runs `--mbt` simulation traces and tallies `mbt::actionTaken`; fails if any step action has `0` hits (unless `--allow-dead-actions` is passed for debugging).
-4. **Per-Invariant Simulation & Decoded Timelines:** Runs 3,000 traces per invariant on Quint's Java-free Rust backend, decodes ITF JSON (`#bigint`, `#map`, `#set`) on any violation, and prints a concise step-by-step state-diff timeline.
-5. **Optional Exhaustive Check (`--exhaustive`):** Runs `quint verify` (Apalache/Z3) when Java 17+ is installed.
-6. **PR Summary (`--markdown`):** Prints a copy-pasteable audit table of action coverage and invariant statuses.
+4. **Observation Reachability Check:** Verifies every declared `observation` (or `--observations`) is reachable in simulation so safety invariants never pass vacuously.
+5. **Single-Pass + Per-Invariant Simulation & Decoded Timelines:** Runs a fast single-pass multi-invariant check on Quint's Java-free Rust backend; on any violation, falls back per-invariant, decodes ITF JSON (`#bigint`, `#map`, `#set`), and prints a step-by-step state-diff timeline.
+6. **Optional Exhaustive Check (`--exhaustive --verify-backend apalache|tlc|veil`):** Runs `quint verify` with Apalache (symbolic SMT), TLC (explicit-state, Java 17+), or Veil (Lean 4 transition-system verifier).
+7. **Optional Trace Export (`--export-traces <dir> --n-traces <N>`):** Exports passing `--mbt` ITF traces for replaying against a real test DB on high-stakes flows.
+8. **PR Summary (`--markdown`):** Prints a copy-pasteable audit table of action coverage, observations, and invariant statuses.
 
 ## Requirements
 
@@ -46,7 +48,9 @@ flowchart TD
 
 | Harness | Manifest | Notes |
 | --- | --- | --- |
-| Cursor, Windsurf, Gemini CLI, etc. | `skills/quint-verify/` | Self-contained bundle via `npx skills add` |
+| Windsurf, Gemini CLI, etc. | `skills/quint-verify/` | Self-contained bundle via `npx skills add` |
+| Cursor | `.cursor-plugin/plugin.json` | Native plugin manifest + self-contained skill |
+| VS Code / GitHub Copilot | `.copilot-plugin/plugin.json` | Native plugin manifest + self-contained skill |
 | Antigravity | `plugin.json`, `rules/AGENTS.md` | Tested locally |
 | Claude Code | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Manifest & skills included |
 | OpenAI Codex | `.codex-plugin/plugin.json`, `.agents/plugins/marketplace.json` | Manifest & skills included |
@@ -75,12 +79,17 @@ codex plugin marketplace add ./quint-verify
 ### Antigravity
 Install into `~/.gemini/config/plugins/quint-verify/` (or run `agy plugin install https://github.com/nimeetshah0/quint-verify`).
 
+### Optional Companion: Quint LSP / KB MCP
+For live Quint type diagnostics and documentation lookup in your editor/agent, see [`quint-co/quint-llm-kit`](https://github.com/quint-co/quint-llm-kit) (`quint-lsp` and `quint-kb` MCP servers).
+
 ## Quickstart
 
 ```bash
 quint-verify doctor
 quint-verify check /tmp/quint-verify/auth_cache.qnt --markdown
-quint-verify check /tmp/quint-verify/auth_cache.qnt --invariants noLeak --max-samples 5000 --json
+quint-verify check /tmp/quint-verify/auth_cache.qnt --invariants noLeak --observations proReached --max-samples 5000 --json
+quint-verify check /tmp/quint-verify/billing.qnt --export-traces /tmp/quint-verify/traces --n-traces 50
+quint-verify check /tmp/quint-verify/auth_cache.qnt --exhaustive --verify-backend tlc
 ```
 
 ## License

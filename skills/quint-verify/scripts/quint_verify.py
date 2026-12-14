@@ -73,6 +73,31 @@ def resolve_java_binary() -> Optional[str]:
     return None
 
 
+def resolve_lean_binary() -> Optional[str]:
+    home = Path.home()
+    asdf_dir = Path(os.environ.get("ASDF_DATA_DIR", str(home / ".asdf")))
+    candidates: List[Path] = []
+    for tool in ("lake", "lean"):
+        which_tool = shutil.which(tool)
+        if which_tool:
+            candidates.append(Path(which_tool))
+        candidates.extend(
+            [
+                home / ".elan" / "bin" / tool,
+                asdf_dir / "shims" / tool,
+                home / ".local" / "share" / "mise" / "shims" / tool,
+            ]
+        )
+    seen: Set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand.exists() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
 def strip_quint_comments(source: str) -> str:
     out: List[str] = []
     i = 0
@@ -208,13 +233,15 @@ def parse_quint_spec(source: str) -> Dict[str, Any]:
     vars_found = re.findall(r"^\s*var\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", cleaned, flags=re.MULTILINE)
     var_set = set(vars_found)
 
-    # Extract only module-level (brace depth == 1) val/def/action declarations.
+    # Extract only module-level (brace depth == 1) val/def/action/invariant/observation declarations.
     decl_pat = re.compile(
-        r"^\s*(pure\s+)?(val|def|action)\s+([A-Za-z_][A-Za-z0-9_]*)\b([^\n=]*?)\s*=\s*",
+        r"^\s*(pure\s+)?(val|def|action|invariant|observation)\s+([A-Za-z_][A-Za-z0-9_]*)\b([^\n=]*?)\s*=\s*",
         flags=re.MULTILINE,
     )
     matches = [m for m in decl_pat.finditer(cleaned) if m.start() < len(depths) and depths[m.start()] == 1]
     vals: Dict[str, Dict[str, Any]] = {}
+    invariants: Dict[str, Dict[str, Any]] = {}
+    observations: Dict[str, Dict[str, Any]] = {}
     defs: Dict[str, str] = {}
     actions: List[str] = []
     step_body = ""
@@ -236,6 +263,10 @@ def parse_quint_spec(source: str) -> Dict[str, Any]:
 
         if kind == "val":
             vals[name] = {"pure": is_pure, "body": body}
+        elif kind == "invariant":
+            invariants[name] = {"pure": is_pure, "body": body}
+        elif kind == "observation":
+            observations[name] = {"pure": is_pure, "body": body}
         elif kind == "def":
             defs[name] = body
         elif kind == "action":
@@ -263,6 +294,8 @@ def parse_quint_spec(source: str) -> Dict[str, Any]:
         "vars": vars_found,
         "varSet": var_set,
         "vals": vals,
+        "invariants": invariants,
+        "observations": observations,
         "defs": defs,
         "stepActions": step_actions,
     }
@@ -316,7 +349,10 @@ def audit_spec_and_select_invariants(
     violations: List[Dict[str, str]] = []
     var_set: Set[str] = parsed["varSet"]
     vals: Dict[str, Dict[str, Any]] = parsed["vals"]
+    invs: Dict[str, Dict[str, Any]] = parsed.get("invariants", {})
+    obs: Dict[str, Dict[str, Any]] = parsed.get("observations", {})
     defs: Dict[str, str] = parsed["defs"]
+    val_like: Dict[str, Dict[str, Any]] = {**vals, **invs, **obs}
 
     if not var_set:
         violations.append(
@@ -330,9 +366,11 @@ def audit_spec_and_select_invariants(
     selected: List[str] = []
     if requested_invs:
         selected = requested_invs
+    elif invs:
+        selected = list(invs.keys())
     else:
         for name, info in vals.items():
-            if not info["pure"] and expr_depends_on_var(info["body"], var_set, vals, defs):
+            if not info["pure"] and expr_depends_on_var(info["body"], var_set, val_like, defs):
                 selected.append(name)
 
     if not selected:
@@ -340,32 +378,77 @@ def audit_spec_and_select_invariants(
             {
                 "kind": "no_invariants",
                 "decl": "<module>",
-                "detail": "No state-dependent invariants found (declare a non-pure `val` or pass `--invariants`).",
+                "detail": "No state-dependent invariants found (declare an `invariant`, a non-pure `val`, or pass `--invariants`).",
             }
         )
         return [], violations
 
     for inv in selected:
-        if inv not in vals:
+        info = invs.get(inv) or vals.get(inv)
+        if info is None:
             violations.append(
                 {
                     "kind": "missing_invariant",
                     "decl": inv,
-                    "detail": f"Invariant `{inv}` is not declared as a top-level `val` in the spec.",
+                    "detail": f"Invariant `{inv}` is not declared as a top-level `invariant` or `val` in the spec.",
                 }
             )
             continue
-        info = vals[inv]
         trivial_msg = is_trivial_invariant_body(info["body"])
         if trivial_msg:
             violations.append({"kind": "trivial_invariant", "decl": inv, "detail": trivial_msg})
             continue
-        if not expr_depends_on_var(info["body"], var_set, vals, defs):
+        if not expr_depends_on_var(info["body"], var_set, val_like, defs):
             violations.append(
                 {
                     "kind": "trivial_invariant",
                     "decl": inv,
                     "detail": f"Invariant `{inv}` does not reference any state `var` (constant/vacuous check).",
+                }
+            )
+
+    return selected, violations
+
+
+def audit_spec_and_select_observations(
+    parsed: Dict[str, Any], requested_obs: Optional[List[str]]
+) -> Tuple[List[str], List[Dict[str, str]]]:
+    violations: List[Dict[str, str]] = []
+    var_set: Set[str] = parsed["varSet"]
+    vals: Dict[str, Dict[str, Any]] = parsed["vals"]
+    invs: Dict[str, Dict[str, Any]] = parsed.get("invariants", {})
+    obs: Dict[str, Dict[str, Any]] = parsed.get("observations", {})
+    defs: Dict[str, str] = parsed["defs"]
+    val_like: Dict[str, Dict[str, Any]] = {**vals, **invs, **obs}
+
+    selected: List[str] = requested_obs if requested_obs is not None else list(obs.keys())
+    for name in selected:
+        info = obs.get(name) or vals.get(name)
+        if info is None:
+            violations.append(
+                {
+                    "kind": "missing_observation",
+                    "decl": name,
+                    "detail": f"Observation `{name}` is not declared as a top-level `observation` or `val` in the spec.",
+                }
+            )
+            continue
+        trivial_msg = is_trivial_invariant_body(info["body"])
+        if trivial_msg:
+            violations.append(
+                {
+                    "kind": "trivial_observation",
+                    "decl": name,
+                    "detail": trivial_msg.replace("Invariant", "Observation"),
+                }
+            )
+            continue
+        if var_set and not expr_depends_on_var(info["body"], var_set, val_like, defs):
+            violations.append(
+                {
+                    "kind": "trivial_observation",
+                    "decl": name,
+                    "detail": f"Observation `{name}` does not reference any state `var` (constant/vacuous witness).",
                 }
             )
 
@@ -475,9 +558,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     java_bin = resolve_java_binary()
     if java_bin:
-        print(f"Java:   available ({java_bin}; `--exhaustive` Apalache mode enabled)")
+        print(f"Java:   available ({java_bin}; `--exhaustive` Apalache/TLC enabled)")
     else:
-        print("Java:   not found (optional; default Rust simulator works without Java, `--exhaustive` disabled)")
+        print("Java:   not found (optional; default Rust simulator works without Java, `--exhaustive` Apalache/TLC disabled)")
+
+    lean_bin = resolve_lean_binary()
+    if lean_bin:
+        print(f"Lean/Lake: available ({lean_bin}; `--exhaustive --verify-backend veil` enabled)")
+    else:
+        print("Lean/Lake: not found (optional; only needed for `--exhaustive --verify-backend veil`)")
     return 0
 
 
@@ -490,16 +579,19 @@ def format_pr_markdown(
     dead_actions: List[str],
     inv_results: List[Dict[str, Any]],
     exhaustive: bool,
+    verify_backend: str = "apalache",
+    obs_results: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     cov_summary = ", ".join(f"`{k}`={v}" for k, v in action_counts.items()) or "none"
     dead_note = f"0 dead actions" if not dead_actions else f"{len(dead_actions)} dead ({', '.join(dead_actions)})"
+    ex_note = f"enabled ({verify_backend})" if exhaustive else "skipped (Rust simulation mode)"
     lines = [
         "### Quint I/O & Concurrency Audit Summary",
         "",
         f"- **Model:** `{spec_label}`",
         f"- **Simulation Config:** `{max_samples}` samples/invariant, `{max_steps}` max steps (`{cov_traces}` coverage traces)",
         f"- **Action Coverage:** {dead_note} ({cov_summary})",
-        f"- **Exhaustive (`quint verify`):** {'enabled' if exhaustive else 'skipped (Rust simulation mode)'}",
+        f"- **Exhaustive (`quint verify`):** {ex_note}",
         "",
         "| Invariant | Status | Notes |",
         "| --- | --- | --- |",
@@ -508,6 +600,18 @@ def format_pr_markdown(
         status = "PASS" if item["ok"] else "VIOLATED"
         note = item.get("note", "0 violations")
         lines.append(f"| `{item['name']}` | {status} | {note} |")
+    if obs_results:
+        lines.extend(
+            [
+                "",
+                "| Observation (Reachability) | Status | Notes |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for item in obs_results:
+            status = "REACHED" if item["ok"] else "UNREACHABLE"
+            note = item.get("note", "reached")
+            lines.append(f"| `{item['name']}` | {status} | {note} |")
     return "\n".join(lines)
 
 
@@ -520,8 +624,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not quint_bin:
         return fail("`quint` CLI not found. Install with `npm install -g @informalsystems/quint` or set `QUINT_BIN`.")
 
-    if args.exhaustive and not resolve_java_binary():
-        return fail("`--exhaustive` requires Java 17+ (`quint verify` uses Apalache). Omit `--exhaustive` for Java-free Rust simulation.")
+    if args.exhaustive:
+        if args.verify_backend in ("apalache", "tlc") and not resolve_java_binary():
+            return fail(
+                f"`--exhaustive --verify-backend {args.verify_backend}` requires Java 17+. "
+                "Omit `--exhaustive` for Java-free Rust simulation."
+            )
+        if args.verify_backend == "veil" and not resolve_lean_binary():
+            return fail(
+                "`--exhaustive --verify-backend veil` requires Lean 4 / Lake (`lake` or `lean` not found on PATH)."
+            )
 
     json_mode = bool(args.json)
     log_stream = sys.stderr if json_mode else sys.stdout
@@ -544,7 +656,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     requested_invs = (
         [x.strip() for x in args.invariants.split(",") if x.strip()] if args.invariants else None
     )
-    selected_invs, audit_violations = audit_spec_and_select_invariants(parsed, requested_invs)
+    requested_obs = (
+        [x.strip() for x in args.observations.split(",") if x.strip()] if args.observations else None
+    )
+    selected_invs, inv_violations = audit_spec_and_select_invariants(parsed, requested_invs)
+    selected_obs, obs_violations = audit_spec_and_select_observations(parsed, requested_obs)
+    audit_violations = inv_violations + obs_violations
 
     if audit_violations:
         if json_mode:
@@ -555,6 +672,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                         "spec": str(spec_path),
                         "auditViolations": audit_violations,
                         "deadActions": [],
+                        "observations": [],
                         "invariants": [],
                     },
                     indent=2,
@@ -647,20 +765,21 @@ def cmd_check(args: argparse.Namespace) -> int:
                     )
                 return fail(msg)
 
-        # 3. Simulate each invariant separately so every violation gets a full timeline
-        inv_results: List[Dict[str, Any]] = []
+        # 3. Observation reachability check (catches vacuous models)
+        obs_results: List[Dict[str, Any]] = []
         any_failed = False
 
-        for idx, inv in enumerate(selected_invs):
-            out_itf = tmp_path / f"inv_{idx}.itf.json"
-            sim_cmd = [
+        for idx, obs in enumerate(selected_obs):
+            obs_itf = tmp_path / f"obs_{idx}.itf.json"
+            obs_cmd = [
                 quint_bin,
                 "run",
                 str(spec_path),
                 *main_args,
                 "--mbt",
-                "--invariant",
-                inv,
+                "--no-invariant",
+                "--observation",
+                obs,
                 "--max-samples",
                 str(args.max_samples),
                 "--max-steps",
@@ -670,9 +789,76 @@ def cmd_check(args: argparse.Namespace) -> int:
                 "--verbosity",
                 "1",
                 "--out-itf",
-                str(out_itf),
+                str(obs_itf),
             ]
-            s_rc, s_out, s_err, s_to = run_subprocess(sim_cmd, cwd=spec_path.parent, timeout=args.timeout)
+            o_rc, o_out, o_err, o_to = run_subprocess(obs_cmd, cwd=spec_path.parent, timeout=args.timeout)
+            if o_to:
+                any_failed = True
+                obs_results.append({"name": obs, "ok": False, "note": "timed out"})
+                print(f"✗ Observation `{obs}`: TIMEOUT after {args.timeout:g}s", file=sys.stderr)
+            elif o_rc == 0:
+                tl = format_itf_timeline(obs_itf) if obs_itf.exists() else []
+                note = f"reached in {len(tl)} steps" if tl else "reached"
+                obs_results.append({"name": obs, "ok": True, "note": note})
+                print(f"✓ Observation `{obs}`: REACHED ({note})", file=log_stream)
+            else:
+                any_failed = True
+                obs_results.append({"name": obs, "ok": False, "note": "unreachable (0 traces)"})
+                print(
+                    f"  [VIOLATION:unreachable_observation] {obs}: No trace reached observation in {args.max_samples} samples.",
+                    file=sys.stderr,
+                )
+
+        # 4. Simulate invariants (single-pass fast path when >1 invariant, falling back per-invariant on failure)
+        inv_results: List[Dict[str, Any]] = []
+        fast_passed = False
+        if len(selected_invs) > 1:
+            fast_cmd = [
+                quint_bin,
+                "run",
+                str(spec_path),
+                *main_args,
+                "--invariants",
+                *selected_invs,
+                "--max-samples",
+                str(args.max_samples),
+                "--max-steps",
+                str(args.max_steps),
+                "--seed",
+                str(args.seed),
+                "--verbosity",
+                "1",
+            ]
+            f_rc, _f_out, _f_err, f_to = run_subprocess(fast_cmd, cwd=spec_path.parent, timeout=args.timeout)
+            fast_passed = (not f_to) and (f_rc == 0)
+
+        for idx, inv in enumerate(selected_invs):
+            if fast_passed:
+                s_rc, s_out, s_err, s_to = 0, "", "", False
+                out_itf = tmp_path / f"inv_{idx}.itf.json"
+            else:
+                out_itf = tmp_path / f"inv_{idx}.itf.json"
+                sim_cmd = [
+                    quint_bin,
+                    "run",
+                    str(spec_path),
+                    *main_args,
+                    "--mbt",
+                    "--invariant",
+                    inv,
+                    "--max-samples",
+                    str(args.max_samples),
+                    "--max-steps",
+                    str(args.max_steps),
+                    "--seed",
+                    str(args.seed),
+                    "--verbosity",
+                    "1",
+                    "--out-itf",
+                    str(out_itf),
+                ]
+                s_rc, s_out, s_err, s_to = run_subprocess(sim_cmd, cwd=spec_path.parent, timeout=args.timeout)
+
             if s_to:
                 any_failed = True
                 inv_results.append({"name": inv, "ok": False, "note": "timed out", "timeline": []})
@@ -687,6 +873,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                         "verify",
                         str(spec_path),
                         *main_args,
+                        "--backend",
+                        args.verify_backend,
                         "--invariant",
                         inv,
                         "--max-steps",
@@ -699,14 +887,14 @@ def cmd_check(args: argparse.Namespace) -> int:
                             {
                                 "name": inv,
                                 "ok": False,
-                                "note": "violated in exhaustive verify",
+                                "note": f"violated in exhaustive verify ({args.verify_backend})",
                                 "timeline": [],
                                 "detail": (ex_err or ex_out).strip(),
                             }
                         )
-                        print(f"✗ Invariant `{inv}`: FAILED exhaustive `quint verify`", file=sys.stderr)
+                        print(f"✗ Invariant `{inv}`: FAILED exhaustive `quint verify --backend {args.verify_backend}`", file=sys.stderr)
                         continue
-                    note = f"verified exhaustively up to {args.max_steps} steps"
+                    note = f"verified exhaustively ({args.verify_backend}, <= {args.max_steps} steps)"
                 inv_results.append({"name": inv, "ok": True, "note": note, "timeline": []})
                 print(f"✓ Invariant `{inv}`: PASS ({note})", file=log_stream)
             else:
@@ -720,23 +908,54 @@ def cmd_check(args: argparse.Namespace) -> int:
                 if not timeline:
                     print(f"  {(s_err or s_out).strip()}", file=sys.stderr)
 
-    elapsed = time.monotonic() - t0
     overall_ok = not any_failed and (not dead_actions or args.allow_dead_actions)
+    exported_traces: Optional[Dict[str, Any]] = None
+    if args.export_traces and overall_ok:
+        export_dir = Path(args.export_traces).resolve()
+        export_dir.mkdir(parents=True, exist_ok=True)
+        exp_cmd = [
+            quint_bin,
+            "run",
+            str(spec_path),
+            *main_args,
+            "--mbt",
+            "--no-invariant",
+            "--n-traces",
+            str(args.n_traces),
+            "--max-samples",
+            str(max(args.n_traces, args.max_samples)),
+            "--max-steps",
+            str(args.max_steps),
+            "--seed",
+            str(args.seed),
+            "--verbosity",
+            "0",
+            "--out-itf",
+            str(export_dir / "trace_{seq}.itf.json"),
+        ]
+        exp_rc, exp_out, exp_err, exp_to = run_subprocess(exp_cmd, cwd=spec_path.parent, timeout=args.timeout)
+        if exp_to or exp_rc != 0:
+            return fail(f"Trace export failed:\n{(exp_err or exp_out).strip()}")
+        exported_files = sorted(export_dir.glob("trace_*.itf.json"))
+        exported_traces = {"dir": str(export_dir), "count": len(exported_files)}
+        print(f"Exported {len(exported_files)} ITF trace(s) to {export_dir}", file=log_stream)
+
+    elapsed = time.monotonic() - t0
 
     if json_mode:
-        print(
-            json.dumps(
-                {
-                    "ok": overall_ok,
-                    "spec": str(spec_path),
-                    "elapsedSeconds": round(elapsed, 3),
-                    "actionCounts": action_counts,
-                    "deadActions": dead_actions,
-                    "invariants": inv_results,
-                },
-                indent=2,
-            )
-        )
+        payload: Dict[str, Any] = {
+            "ok": overall_ok,
+            "spec": str(spec_path),
+            "elapsedSeconds": round(elapsed, 3),
+            "actionCounts": action_counts,
+            "deadActions": dead_actions,
+            "observations": obs_results,
+            "invariants": inv_results,
+            "verifyBackend": args.verify_backend if args.exhaustive else None,
+        }
+        if exported_traces is not None:
+            payload["exportedTraces"] = exported_traces
+        print(json.dumps(payload, indent=2))
     else:
         print(
             f"Summary: {sum(1 for r in inv_results if r['ok'])}/{len(inv_results)} invariants passed "
@@ -755,6 +974,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                     dead_actions=dead_actions,
                     inv_results=inv_results,
                     exhaustive=bool(args.exhaustive),
+                    verify_backend=args.verify_backend,
+                    obs_results=obs_results,
                 )
             )
 
@@ -798,6 +1019,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument("spec", help="Path to .qnt specification file")
     p_check.add_argument("--invariants", default=None, help="Comma-separated invariant names (auto-discovered if omitted)")
+    p_check.add_argument("--observations", default=None, help="Comma-separated observation names to require reachability for")
     p_check.add_argument("--main", default=None, help="Main Quint module name (if different from filename)")
     p_check.add_argument("--max-samples", type=positive_int, default=3000, help="Simulation traces per invariant (default 3000)")
     p_check.add_argument("--max-steps", type=positive_int, default=20, help="Max steps per trace (default 20)")
@@ -805,7 +1027,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--seed", default="42", help="Deterministic RNG seed (default 42)")
     p_check.add_argument("--timeout", type=positive_float, default=120.0, help="Per-subprocess timeout in seconds (default 120)")
     p_check.add_argument("--allow-dead-actions", action="store_true", help="Warn instead of failing on 0-hit actions")
-    p_check.add_argument("--exhaustive", action="store_true", help="Also run `quint verify` (requires Java 17+ / Apalache)")
+    p_check.add_argument("--exhaustive", action="store_true", help="Also run `quint verify` with --verify-backend")
+    p_check.add_argument(
+        "--verify-backend",
+        choices=["apalache", "tlc", "veil"],
+        default="apalache",
+        help="Backend for --exhaustive `quint verify` (default: apalache)",
+    )
+    p_check.add_argument("--export-traces", default=None, help="Directory to export passing --mbt ITF traces into")
+    p_check.add_argument("--n-traces", type=positive_int, default=25, help="Number of traces to export with --export-traces (default 25)")
     p_check.add_argument("--markdown", action="store_true", help="Print a copy-pasteable PR Audit Summary table")
     p_check.add_argument("--json", action="store_true", help="Emit machine-readable JSON on stdout")
     p_check.add_argument("--quint-bin", default=None, help="Explicit path to quint binary")

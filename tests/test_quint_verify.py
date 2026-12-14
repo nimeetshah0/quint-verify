@@ -3,9 +3,11 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN = REPO_ROOT / "bin" / "quint-verify"
@@ -145,6 +147,43 @@ TRIVIAL_INV_SPEC = """module trivial_inv {
 }
 """
 
+NATIVE_OBS_SPEC = """module native_obs {
+  var count: int
+  var capped: bool
+  action init = all { count' = 0, capped' = false }
+  action inc = all {
+    count < 5,
+    count' = count + 1,
+    capped' = (count + 1 >= 5),
+  }
+  action reset = all { count' = 0, capped' = false }
+  action step = any { inc, reset }
+  invariant inBounds = count >= 0 and count <= 5
+  invariant capConsistent = not(capped) or count == 5
+  observation reachedCap = capped and count == 5
+}
+"""
+
+UNREACHABLE_OBS_SPEC = """module unreachable_obs {
+  var count: int
+  action init = all { count' = 0 }
+  action inc = all { count' = count + 1 }
+  action step = any { inc }
+  invariant nonNeg = count >= 0
+  observation impossible = count < 0
+}
+"""
+
+TRIVIAL_OBS_SPEC = """module trivial_obs {
+  var count: int
+  action init = all { count' = 0 }
+  action inc = all { count' = count + 1 }
+  action step = any { inc }
+  invariant nonNeg = count >= 0
+  observation alwaysTrue = true
+}
+"""
+
 
 class TestQuintVerifyPlugin(unittest.TestCase):
     def test_manifests_version_and_trimmed_skill(self):
@@ -153,6 +192,8 @@ class TestQuintVerifyPlugin(unittest.TestCase):
             REPO_ROOT / ".claude-plugin" / "plugin.json",
             REPO_ROOT / ".claude-plugin" / "marketplace.json",
             REPO_ROOT / ".codex-plugin" / "plugin.json",
+            REPO_ROOT / ".cursor-plugin" / "plugin.json",
+            REPO_ROOT / ".copilot-plugin" / "plugin.json",
             REPO_ROOT / ".agents" / "plugins" / "marketplace.json",
         ]
         for path in manifests:
@@ -161,11 +202,11 @@ class TestQuintVerifyPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.1.0", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.2.0", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.1.0", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.2.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "scripts").exists())
         self.assertTrue(BIN.exists() and os.access(BIN, os.X_OK))
@@ -173,6 +214,7 @@ class TestQuintVerifyPlugin(unittest.TestCase):
         skill_md = SKILL_DIR / "SKILL.md"
         self.assertTrue(skill_md.exists())
         self.assertLessEqual(len(skill_md.read_text(encoding="utf-8").splitlines()), 85)
+        self.assertTrue((SKILL_DIR / "references" / "quint-pitfalls.md").exists())
 
     def test_bin_works_via_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -280,9 +322,102 @@ class TestQuintVerifyPlugin(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             spec = Path(tmp) / "clean_queue.qnt"
             spec.write_text(CLEAN_SPEC, encoding="utf-8")
-            for flag in ("--max-samples", "--max-steps", "--coverage-traces", "--timeout"):
+            for flag in ("--max-samples", "--max-steps", "--coverage-traces", "--timeout", "--n-traces"):
                 res = run_cmd([str(BIN), "check", str(spec), flag, "0"], cwd=Path(tmp))
                 self.assertNotEqual(res.returncode, 0, f"{flag} 0 must fail")
+
+    def test_native_invariants_and_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "native_obs.qnt"
+            spec.write_text(NATIVE_OBS_SPEC, encoding="utf-8")
+            res = run_cmd(
+                [str(BIN), "check", str(spec), "--max-samples", "500", "--coverage-traces", "15", "--markdown"],
+                cwd=Path(tmp),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("Observation `reachedCap`: REACHED", res.stdout)
+            self.assertIn("2/2 invariants passed", res.stdout)
+            self.assertIn("| `reachedCap` | REACHED |", res.stdout)
+
+            res_json = run_cmd(
+                [str(BIN), "check", str(spec), "--max-samples", "500", "--coverage-traces", "15", "--json"],
+                cwd=Path(tmp),
+            )
+            self.assertEqual(res_json.returncode, 0, res_json.stderr + res_json.stdout)
+            payload = json.loads(res_json.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertEqual([x["name"] for x in payload["observations"]], ["reachedCap"])
+            self.assertTrue(payload["observations"][0]["ok"])
+
+            unreach = Path(tmp) / "unreachable_obs.qnt"
+            unreach.write_text(UNREACHABLE_OBS_SPEC, encoding="utf-8")
+            res_unreach = run_cmd(
+                [str(BIN), "check", str(unreach), "--max-samples", "500", "--coverage-traces", "15"],
+                cwd=Path(tmp),
+            )
+            self.assertNotEqual(res_unreach.returncode, 0)
+            self.assertIn("unreachable_observation", res_unreach.stderr)
+
+            triv_obs = Path(tmp) / "trivial_obs.qnt"
+            triv_obs.write_text(TRIVIAL_OBS_SPEC, encoding="utf-8")
+            res_triv = run_cmd([str(BIN), "check", str(triv_obs)], cwd=Path(tmp))
+            self.assertNotEqual(res_triv.returncode, 0)
+            self.assertIn("trivial_observation", res_triv.stderr)
+
+    def test_export_traces_writes_itf_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "clean_queue.qnt"
+            spec.write_text(CLEAN_SPEC, encoding="utf-8")
+            traces_dir = Path(tmp) / "traces"
+            res = run_cmd(
+                [
+                    str(BIN),
+                    "check",
+                    str(spec),
+                    "--max-samples",
+                    "500",
+                    "--coverage-traces",
+                    "15",
+                    "--export-traces",
+                    str(traces_dir),
+                    "--n-traces",
+                    "5",
+                    "--json",
+                ],
+                cwd=Path(tmp),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["exportedTraces"]["count"], 5)
+            files = sorted(traces_dir.glob("trace_*.itf.json"))
+            self.assertEqual(len(files), 5)
+            first = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertIn("states", first)
+
+    def test_doctor_and_verify_backend_validation(self):
+        res_doc = run_cmd([str(BIN), "doctor"], cwd=REPO_ROOT)
+        self.assertEqual(res_doc.returncode, 0, res_doc.stderr + res_doc.stdout)
+        for label in ("Python:", "Quint:", "Java:", "Lean/Lake:"):
+            self.assertIn(label, res_doc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "clean_queue.qnt"
+            spec.write_text(CLEAN_SPEC, encoding="utf-8")
+            res_bad = run_cmd(
+                [str(BIN), "check", str(spec), "--exhaustive", "--verify-backend", "bogus"],
+                cwd=Path(tmp),
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+
+            sys.path.insert(0, str(SKILL_SCRIPTS))
+            import quint_verify as qv
+
+            args = qv.build_parser().parse_args(
+                ["check", str(spec), "--exhaustive", "--verify-backend", "tlc"]
+            )
+            with mock.patch.object(qv, "resolve_java_binary", return_value=None):
+                rc = qv.cmd_check(args)
+            self.assertNotEqual(rc, 0)
 
 
 if __name__ == "__main__":

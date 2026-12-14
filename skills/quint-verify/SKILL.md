@@ -17,20 +17,19 @@ Model actual async/stateful code paths in [Quint](https://quint.sh), simulate th
 
 ## Step 1: Triage & Seam Inventory
 
-Read the actual implementation files (handlers, listeners, stores, callers) and list:
+Read the actual implementation files and **grep every reader & writer** of each touched DB table, cache, or storage key across the repo (to catch sibling callers). List:
 1. **Shared mutable state:** DB tables, caches, storage keys, queues, outbound side effects (emails, charges), and module-level flags.
-2. **Real interleaving seams:** every `await` boundary, callback, retry loop, or concurrent caller (two tabs, two workers, webhook + UI).
+2. **Real interleaving seams:** mechanically split **every `await` boundary** into `start<Op>` (adds to `inFlight`) -> `finish<Op>` (completes later) — never collapse a read-await-write into one atomic step. Include callbacks, retries, and concurrent callers (two tabs, two workers, webhook + UI).
 3. **Failure & chaos events:** duplicate delivery, out-of-order responses, network timeouts/errors, mid-flight crashes, account switch/sign-out.
-4. **Safety invariants (2–5):** derive from ticket/domain guarantees (*"a free user never gets Pro fallback"*, *"duplicate webhooks never double-charge"*), **not** by rationalizing existing code guards.
+4. **Safety invariants & observations (2–5):** derive `invariant`s from ticket/domain guarantees (*"a free user never gets Pro fallback"*), **not** by rationalizing existing code guards, plus 1–2 `observation` reachability witnesses (e.g. happy-path completion) so invariants never pass vacuously.
 
 ## Step 2: Ephemeral Quint Model & Audit (`quint-verify check`)
 
 Write `/tmp/quint-verify/<flow>.qnt` (**never** commit `.qnt` files into the target repo unless the user explicitly asks).
-- Split multi-step async functions at real `await` boundaries (`start<Op>` adding to an `inFlight` set + `finish<Op>` completing later) so interleavings can occur mid-flight.
-- Mirror the **actual** guards and overwrites in the code (including missing checks).
-- Declare non-`pure` top-level `val` invariants referencing state `var`s (never `true` or constant expressions).
-- Run `quint-verify check /tmp/quint-verify/<flow>.qnt --invariants inv1,inv2`.
-- Fix any `[VIOLATION:dead_action]` (unreachable action) or `[VIOLATION:trivial_invariant]` before trusting results.
+- Mirror the **actual** guards and overwrites in the code (including missing checks). See [quint-pitfalls.md](references/quint-pitfalls.md) if `typecheck` fails.
+- Declare non-`pure` `invariant`s and `observation`s referencing state `var`s (never `true` or constants).
+- Run `quint-verify check /tmp/quint-verify/<flow>.qnt` (add `--markdown` for PR summaries, or `--export-traces /tmp/quint-verify/traces --n-traces 50` for high-stakes flows like billing/ledgers to replay passing traces against a test DB).
+- Fix any `[VIOLATION:dead_action]`, `[VIOLATION:unreachable_observation]`, or `[VIOLATION:trivial_invariant]` before trusting results.
 
 ## Step 3: Live Reproduction (Mandatory Before Reporting a Bug)
 
@@ -41,10 +40,10 @@ If `quint-verify check` reports an invariant violation, treat the counterexample
 ## Step 4: Fix, Re-Verify, & Clean Up
 
 1. Fix confirmed bugs in the project code.
-2. Update `/tmp/quint-verify/<flow>.qnt` to match the fixed guards and run `quint-verify check /tmp/quint-verify/<flow>.qnt --markdown` until all invariants pass with 0 dead actions.
+2. Update `/tmp/quint-verify/<flow>.qnt` to match the fixed guards and run `quint-verify check /tmp/quint-verify/<flow>.qnt --markdown` until all invariants pass and all observations are reached with 0 dead actions.
 3. Add targeted regression tests to the repo's existing test suite only for bugs you actually fixed. Leave zero `.qnt` or temporary repro files in the repo.
 
 ## Evidence Rules
 
 - Lowered `--max-samples < 500`, `--max-steps < 8`, or `--allow-dead-actions` are for local debugging only and never count as final PR evidence.
-- Add `--exhaustive` when Java 17+ is available and bounded Apalache verification is needed.
+- Add `--exhaustive --verify-backend tlc|apalache|veil` when bounded/Lean-backed verification is needed (`tlc`/`apalache` require Java 17+; `veil` requires Lean 4).
