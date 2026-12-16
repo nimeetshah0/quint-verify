@@ -17,8 +17,9 @@ Every `action` in an `all { ... }` block must assign `v' = ...` for **every** `v
 - Wrong: `nondet u = inFlight.oneOf()` without checking emptiness.
 - Right: `all { inFlight.size() > 0, nondet u = inFlight.oneOf(), ... }` with small finite sets (e.g., `Set("alice", "bob")`, 2 tabs).
 
-## 4. Native `invariant` & `observation` (Quint >= 0.34)
-Declare safety properties with `invariant` and happy-path reachability milestones with `observation` so invariants never pass vacuously.
+## 4. Native `invariant`, `observation` & `// @assumes` (Quint >= 0.34)
+Declare safety properties with `invariant` and happy-path reachability milestones with `observation` so invariants never pass vacuously. If an invariant intentionally excludes a known edge case or timing window, annotate it with `// @assumes` directly above the declaration so `--markdown` and `--json` surface the caveat:
+- `// @assumes excludes same-value ABA recycle (no backend version field)`
 - `invariant noCrossAccountLeak = not(leaked)`
 - `observation proCachePopulated = (activeUser == "alice" and cacheUser == "alice")`
 

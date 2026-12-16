@@ -263,7 +263,31 @@ def brace_depth_at_offsets(text: str) -> List[int]:
     return depths
 
 
+def extract_decl_assumptions(source: str) -> Dict[str, List[str]]:
+    assumptions: Dict[str, List[str]] = {}
+    pending: List[str] = []
+    assumes_pat = re.compile(r"^\s*//+\s*@assumes\b[:\s]*(.+)$", flags=re.IGNORECASE)
+    decl_pat = re.compile(r"^\s*(?:pure\s+)?(?:invariant|val)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+    for line in source.splitlines():
+        m_a = assumes_pat.match(line)
+        if m_a:
+            text = m_a.group(1).strip()
+            if text:
+                pending.append(text)
+            continue
+        if line.lstrip().startswith("//"):
+            continue
+        m_d = decl_pat.match(line)
+        if m_d and pending:
+            assumptions[m_d.group(1)] = list(pending)
+            pending.clear()
+            continue
+        pending.clear()
+    return assumptions
+
+
 def parse_quint_spec(source: str) -> Dict[str, Any]:
+    assumptions = extract_decl_assumptions(source)
     cleaned = strip_quint_comments(source)
     depths = brace_depth_at_offsets(cleaned)
     vars_found = re.findall(r"^\s*var\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", cleaned, flags=re.MULTILINE)
@@ -332,6 +356,7 @@ def parse_quint_spec(source: str) -> Dict[str, Any]:
         "vals": vals,
         "invariants": invariants,
         "observations": observations,
+        "assumptions": assumptions,
         "defs": defs,
         "stepActions": step_actions,
     }
@@ -621,7 +646,7 @@ def format_pr_markdown(
 ) -> str:
     cov_summary = ", ".join(f"`{k}`={v}" for k, v in action_counts.items()) or "none"
     dead_note = f"0 dead actions" if not dead_actions else f"{len(dead_actions)} dead ({', '.join(dead_actions)})"
-    ex_note = f"enabled ({verify_backend})" if exhaustive else "skipped (Rust simulation mode)"
+    ex_note = f"exhaustive ({verify_backend})" if exhaustive else "sampled simulation (not exhaustive)"
     lines = [
         "### Quint I/O & Concurrency Audit Summary",
         "",
@@ -633,15 +658,28 @@ def format_pr_markdown(
         [
             f"- **Simulation Config:** `{max_samples}` samples/invariant, `{max_steps}` max steps (`{cov_traces}` coverage traces)",
             f"- **Action Coverage:** {dead_note} ({cov_summary})",
-            f"- **Exhaustive (`quint verify`):** {ex_note}",
+            f"- **Verification Mode:** {ex_note}",
             "",
             "| Invariant | Status | Notes |",
             "| --- | --- | --- |",
         ]
     )
+    status_labels = {
+        "sampled_pass": "SAMPLED PASS",
+        "exhaustive_pass": "EXHAUSTIVE PASS",
+        "violated": "VIOLATED",
+        "unproved": "UNPROVED",
+    }
     for item in inv_results:
-        status = "PASS" if item["ok"] else "VIOLATED"
+        assumps = item.get("assumptions") or []
+        raw_status = item.get("status") or ("sampled_pass" if item.get("ok") else "violated")
+        status = status_labels.get(raw_status, "SAMPLED PASS" if item.get("ok") else "VIOLATED")
+        if assumps and raw_status in ("sampled_pass", "exhaustive_pass"):
+            status = f"{status} (with assumptions)"
         note = item.get("note", "0 violations")
+        if assumps:
+            note = f"{note}; assumes: {'; '.join(assumps)}"
+        note = note.replace("|", "\\|")
         lines.append(f"| `{item['name']}` | {status} | {note} |")
     if obs_results:
         lines.extend(
@@ -653,9 +691,85 @@ def format_pr_markdown(
         )
         for item in obs_results:
             status = "REACHED" if item["ok"] else "UNREACHABLE"
-            note = item.get("note", "reached")
+            note = item.get("note", "reached").replace("|", "\\|")
             lines.append(f"| `{item['name']}` | {status} | {note} |")
     return "\n".join(lines)
+
+
+def classify_verify_result(
+    backend: str,
+    max_steps: int,
+    verify_timeout: float,
+    rc: int,
+    out: str,
+    err: str,
+    timed_out: bool,
+    out_json: Path,
+    out_itf: Optional[Path],
+) -> Dict[str, Any]:
+    if timed_out:
+        return {
+            "ok": False,
+            "status": "unproved",
+            "note": f"timed out after {verify_timeout:g}s ({backend})",
+            "timeline": [],
+            "detail": err.strip(),
+        }
+    if rc == 0:
+        note = (
+            f"verified exhaustively ({backend}, <= {max_steps} steps)"
+            if backend == "apalache"
+            else f"verified exhaustively ({backend}, all reachable states)"
+        )
+        return {"ok": True, "status": "exhaustive_pass", "note": note, "timeline": [], "detail": ""}
+
+    stage_json: Dict[str, Any] = {}
+    if out_json.exists():
+        try:
+            loaded = json.loads(out_json.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                stage_json = loaded
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    stage_status = stage_json.get("status")
+    stage_msg = str(stage_json.get("message") or "").strip()
+    timeline = format_itf_timeline(out_itf) if (out_itf is not None and out_itf.exists()) else []
+    combined_txt = f"{out}\n{err}"
+
+    if stage_status == "violation" or timeline or "[violation]" in combined_txt:
+        note = f"violated at step {len(timeline)} ({backend})" if timeline else f"violated ({backend})"
+        return {
+            "ok": False,
+            "status": "violated",
+            "note": note,
+            "timeline": timeline,
+            "detail": (err or out or stage_msg).strip(),
+        }
+
+    reason = ""
+    if stage_msg and stage_msg.lower() != "error":
+        reason = stage_msg
+    elif isinstance(stage_json.get("errors"), list) and stage_json["errors"]:
+        first_err = stage_json["errors"][0]
+        if isinstance(first_err, dict):
+            reason = str(first_err.get("explanation") or first_err.get("message") or "").strip()
+    if not reason:
+        for line in combined_txt.splitlines():
+            stripped = line.strip()
+            if stripped:
+                reason = stripped
+                break
+    if len(reason) > 140:
+        reason = reason[:137] + "..."
+    note = f"unproved ({backend}): {reason}" if reason else f"unproved ({backend})"
+    return {
+        "ok": False,
+        "status": "unproved",
+        "note": note,
+        "timeline": [],
+        "detail": (err or out or stage_msg).strip(),
+    }
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -854,6 +968,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
         # 4. Simulate invariants (single-pass fast path when >1 invariant, falling back per-invariant on failure)
         inv_results: List[Dict[str, Any]] = []
+        assumptions_map: Dict[str, List[str]] = parsed.get("assumptions", {})
         fast_passed = False
         if len(selected_invs) > 1:
             fast_cmd = [
@@ -875,7 +990,31 @@ def cmd_check(args: argparse.Namespace) -> int:
             f_rc, _f_out, _f_err, f_to = run_subprocess(fast_cmd, cwd=spec_path.parent, timeout=args.timeout)
             fast_passed = (not f_to) and (f_rc == 0)
 
+        ex_fast_passed = False
+        if fast_passed and args.exhaustive and len(selected_invs) > 1:
+            ex_fast_json = tmp_path / "verify_fast.json"
+            ex_fast_cmd = [
+                quint_bin,
+                "verify",
+                str(spec_path),
+                *main_args,
+                "--backend",
+                args.verify_backend,
+                "--invariants",
+                *selected_invs,
+                "--max-steps",
+                str(args.max_steps),
+                "--out",
+                str(ex_fast_json),
+            ]
+            ef_rc, _ef_out, _ef_err, ef_to = run_subprocess(
+                ex_fast_cmd, cwd=spec_path.parent, timeout=args.verify_timeout
+            )
+            ex_fast_passed = (not ef_to) and (ef_rc == 0)
+
         for idx, inv in enumerate(selected_invs):
+            assumps = assumptions_map.get(inv, [])
+            assumes_suffix = f" [assumes: {'; '.join(assumps)}]" if assumps else ""
             if fast_passed:
                 s_rc, s_out, s_err, s_to = 0, "", "", False
                 out_itf = tmp_path / f"inv_{idx}.itf.json"
@@ -904,47 +1043,129 @@ def cmd_check(args: argparse.Namespace) -> int:
 
             if s_to:
                 any_failed = True
-                inv_results.append({"name": inv, "ok": False, "note": "timed out", "timeline": []})
-                print(f"✗ Invariant `{inv}`: TIMEOUT after {args.timeout:g}s", file=sys.stderr)
+                inv_results.append(
+                    {
+                        "name": inv,
+                        "ok": False,
+                        "status": "unproved",
+                        "note": f"simulation timed out after {args.timeout:g}s",
+                        "assumptions": assumps,
+                        "timeline": [],
+                    }
+                )
+                print(f"? Invariant `{inv}`: UNPROVED (simulation timeout after {args.timeout:g}s)", file=sys.stderr)
                 continue
 
             if s_rc == 0:
                 note = f"0 violations ({args.max_samples} samples)"
                 if args.exhaustive:
-                    ex_cmd = [
-                        quint_bin,
-                        "verify",
-                        str(spec_path),
-                        *main_args,
-                        "--backend",
-                        args.verify_backend,
-                        "--invariant",
-                        inv,
-                        "--max-steps",
-                        str(args.max_steps),
-                    ]
-                    ex_rc, ex_out, ex_err, ex_to = run_subprocess(ex_cmd, cwd=spec_path.parent, timeout=args.timeout)
-                    if ex_to or ex_rc != 0:
-                        any_failed = True
-                        inv_results.append(
-                            {
-                                "name": inv,
-                                "ok": False,
-                                "note": f"violated in exhaustive verify ({args.verify_backend})",
-                                "timeline": [],
-                                "detail": (ex_err or ex_out).strip(),
-                            }
+                    if ex_fast_passed:
+                        ex_res = {
+                            "ok": True,
+                            "status": "exhaustive_pass",
+                            "note": (
+                                f"verified exhaustively ({args.verify_backend}, <= {args.max_steps} steps)"
+                                if args.verify_backend == "apalache"
+                                else f"verified exhaustively ({args.verify_backend}, all reachable states)"
+                            ),
+                            "timeline": [],
+                            "detail": "",
+                        }
+                    else:
+                        ex_json = tmp_path / f"verify_{idx}.json"
+                        ex_itf = tmp_path / f"verify_{idx}.itf.json"
+                        ex_cmd = [
+                            quint_bin,
+                            "verify",
+                            str(spec_path),
+                            *main_args,
+                            "--backend",
+                            args.verify_backend,
+                            "--invariant",
+                            inv,
+                            "--max-steps",
+                            str(args.max_steps),
+                            "--out",
+                            str(ex_json),
+                            "--out-itf",
+                            str(ex_itf),
+                        ]
+                        ex_rc, ex_out, ex_err, ex_to = run_subprocess(
+                            ex_cmd, cwd=spec_path.parent, timeout=args.verify_timeout
                         )
-                        print(f"✗ Invariant `{inv}`: FAILED exhaustive `quint verify --backend {args.verify_backend}`", file=sys.stderr)
+                        ex_res = classify_verify_result(
+                            backend=args.verify_backend,
+                            max_steps=args.max_steps,
+                            verify_timeout=args.verify_timeout,
+                            rc=ex_rc,
+                            out=ex_out,
+                            err=ex_err,
+                            timed_out=ex_to,
+                            out_json=ex_json,
+                            out_itf=ex_itf,
+                        )
+                    if not ex_res["ok"]:
+                        any_failed = True
+                        item: Dict[str, Any] = {
+                            "name": inv,
+                            "ok": False,
+                            "status": ex_res["status"],
+                            "note": ex_res["note"],
+                            "assumptions": assumps,
+                            "timeline": ex_res["timeline"],
+                        }
+                        if ex_res.get("detail"):
+                            item["detail"] = ex_res["detail"]
+                        inv_results.append(item)
+                        if ex_res["status"] == "violated":
+                            print(f"✗ Invariant `{inv}`: VIOLATED ({ex_res['note']})", file=sys.stderr)
+                            for line in ex_res["timeline"]:
+                                print(line, file=sys.stderr)
+                            if not ex_res["timeline"] and ex_res.get("detail"):
+                                print(f"  {ex_res['detail']}", file=sys.stderr)
+                        else:
+                            print(f"? Invariant `{inv}`: UNPROVED ({ex_res['note']})", file=sys.stderr)
+                            if ex_res.get("detail"):
+                                for dline in ex_res["detail"].splitlines()[:20]:
+                                    print(f"  {dline}", file=sys.stderr)
                         continue
-                    note = f"verified exhaustively ({args.verify_backend}, <= {args.max_steps} steps)"
-                inv_results.append({"name": inv, "ok": True, "note": note, "timeline": []})
-                print(f"✓ Invariant `{inv}`: PASS ({note})", file=log_stream)
+                    inv_results.append(
+                        {
+                            "name": inv,
+                            "ok": True,
+                            "status": "exhaustive_pass",
+                            "note": ex_res["note"],
+                            "assumptions": assumps,
+                            "timeline": [],
+                        }
+                    )
+                    print(f"✓ Invariant `{inv}`: EXHAUSTIVE PASS ({ex_res['note']}){assumes_suffix}", file=log_stream)
+                else:
+                    inv_results.append(
+                        {
+                            "name": inv,
+                            "ok": True,
+                            "status": "sampled_pass",
+                            "note": note,
+                            "assumptions": assumps,
+                            "timeline": [],
+                        }
+                    )
+                    print(f"✓ Invariant `{inv}`: SAMPLED PASS ({note}){assumes_suffix}", file=log_stream)
             else:
                 any_failed = True
                 timeline = format_itf_timeline(out_itf) if out_itf.exists() else []
                 note = f"violated at step {len(timeline)}" if timeline else "violated"
-                inv_results.append({"name": inv, "ok": False, "note": note, "timeline": timeline})
+                inv_results.append(
+                    {
+                        "name": inv,
+                        "ok": False,
+                        "status": "violated",
+                        "note": note,
+                        "assumptions": assumps,
+                        "timeline": timeline,
+                    }
+                )
                 print(f"✗ Invariant `{inv}`: VIOLATED ({note})", file=sys.stderr)
                 for line in timeline:
                     print(line, file=sys.stderr)
@@ -1071,7 +1292,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--max-steps", type=positive_int, default=20, help="Max steps per trace (default 20)")
     p_check.add_argument("--coverage-traces", type=positive_int, default=40, help="Traces used for dead-action check (default 40)")
     p_check.add_argument("--seed", default="42", help="Deterministic RNG seed (default 42)")
-    p_check.add_argument("--timeout", type=positive_float, default=120.0, help="Per-subprocess timeout in seconds (default 120)")
+    p_check.add_argument("--timeout", type=positive_float, default=120.0, help="Per-subprocess timeout in seconds for simulation (default 120)")
+    p_check.add_argument(
+        "--verify-timeout",
+        type=positive_float,
+        default=300.0,
+        help="Per-subprocess timeout in seconds for --exhaustive quint verify (default 300)",
+    )
     p_check.add_argument("--allow-dead-actions", action="store_true", help="Warn instead of failing on 0-hit actions")
     p_check.add_argument("--exhaustive", action="store_true", help="Also run `quint verify` with --verify-backend")
     p_check.add_argument(

@@ -25,14 +25,14 @@ flowchart TD
 
 ## What `quint-verify check` Does
 
-1. **Static Anti-Cheat Audit:** Parses `<spec.qnt>`, verifies state `var` declarations exist, auto-discovers native `invariant` / `observation` declarations (or non-pure `val` invariants for backwards compatibility), and rejects trivial checks (`true`, `x == x`, or constant expressions referencing no state `var`s).
+1. **Static Anti-Cheat Audit & `// @assumes` Extraction:** Parses `<spec.qnt>`, verifies state `var` declarations exist, auto-discovers native `invariant` / `observation` declarations (or non-pure `val` invariants for backwards compatibility), extracts `// @assumes <reason>` annotations directly above invariants, and rejects trivial checks (`true`, `x == x`, or constant expressions referencing no state `var`s).
 2. **Typecheck (`quint typecheck`):** Catches type and effect errors before simulation.
 3. **Dead-Action Coverage Check:** Runs `--mbt` simulation traces and tallies `mbt::actionTaken`; fails if any step action has `0` hits (unless `--allow-dead-actions` is passed for debugging).
 4. **Observation Reachability Check:** Verifies every declared `observation` (or `--observations`) is reachable in simulation so safety invariants never pass vacuously.
 5. **Single-Pass + Per-Invariant Simulation & Decoded Timelines:** Runs a fast single-pass multi-invariant check on Quint's Java-free Rust backend; on any violation, falls back per-invariant, decodes ITF JSON (`#bigint`, `#map`, `#set`), and prints a step-by-step state-diff timeline.
-6. **Optional Exhaustive Check (`--exhaustive --verify-backend apalache|tlc|veil`):** Runs `quint verify` with Apalache (symbolic SMT), TLC (explicit-state, Java 17+), or Veil (Lean 4 transition-system verifier).
+6. **Optional Exhaustive Check (`--exhaustive --verify-backend apalache|tlc|veil --verify-timeout 300`):** Runs `quint verify` with Apalache (symbolic SMT), TLC (explicit-state, Java 17+), or Veil (Lean 4 transition-system verifier), cleanly distinguishing `EXHAUSTIVE PASS`, `VIOLATED` (with trace), and `UNPROVED` (timeout or backend failure, never mislabeled as `VIOLATED`).
 7. **Optional Trace Export (`--export-traces <dir> --n-traces <N>`):** Exports passing `--mbt` ITF traces for replaying against a real test DB on high-stakes flows.
-8. **PR Summary & Commit Stamp (`--markdown` / `--json`):** Prints a copy-pasteable audit table of action coverage, observations, invariant statuses, and the audited `HEAD` git commit SHA so stale audits after late commits are obvious.
+8. **PR Summary & Honest Verdicts (`--markdown` / `--json`):** Prints `SAMPLED PASS` vs `EXHAUSTIVE PASS` vs `VIOLATED` vs `UNPROVED` (plus `(with assumptions)` when `// @assumes` is present), action coverage, observations, and the audited `HEAD` git commit SHA.
 
 ## Requirements
 
@@ -42,7 +42,8 @@ flowchart TD
   npm install -g @informalsystems/quint
   quint-verify doctor
   ```
-- **Java 17+:** **Not required** for the default Rust simulator (`quint-verify check`). Only needed if you pass `--exhaustive`.
+- **Java 17+ (optional, for `--exhaustive --verify-backend tlc|apalache`):** Not required for the default Rust simulator (`quint-verify check`). Install via `brew install openjdk@17` (macOS) or your distro OpenJDK 17+ package (Linux) when you want exhaustive TLC/Apalache model checking.
+- **Lean 4 / Lake (optional, for `--exhaustive --verify-backend veil`):** Required only for Veil's Lean-backed model checker.
 
 ## Harness Support Status
 

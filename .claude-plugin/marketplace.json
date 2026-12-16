@@ -8,7 +8,7 @@
       "name": "quint-verify",
       "source": "./",
       "description": "Pre-PR Quint I/O, state-machine, and concurrency verification for async code, caches, webhooks, and multi-actor races.",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "category": "development"
     }
   ]

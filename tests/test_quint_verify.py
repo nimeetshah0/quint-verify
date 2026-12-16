@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -202,11 +204,11 @@ class TestQuintVerifyPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.2.1", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.3.0", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.2.1", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.3.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "scripts").exists())
         self.assertTrue(BIN.exists() and os.access(BIN, os.X_OK))
@@ -258,7 +260,7 @@ class TestQuintVerifyPlugin(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn("Action coverage", res.stdout)
             self.assertIn("### Quint I/O & Concurrency Audit Summary", res.stdout)
-            self.assertIn("| `noDoubleSend` | PASS |", res.stdout)
+            self.assertIn("| `noDoubleSend` | SAMPLED PASS |", res.stdout)
 
     def test_catches_buggy_spec_and_decodes_itf_timeline(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,7 +271,7 @@ class TestQuintVerifyPlugin(unittest.TestCase):
                 cwd=Path(tmp),
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("`trivialOk`: PASS", res.stdout)
+            self.assertIn("`trivialOk`: SAMPLED PASS", res.stdout)
             self.assertIn("`noCrossAccountLeak`: VIOLATED", res.stderr)
             self.assertIn("step #", res.stderr)
             self.assertIn("leaked=true", res.stderr)
@@ -322,7 +324,7 @@ class TestQuintVerifyPlugin(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             spec = Path(tmp) / "clean_queue.qnt"
             spec.write_text(CLEAN_SPEC, encoding="utf-8")
-            for flag in ("--max-samples", "--max-steps", "--coverage-traces", "--timeout", "--n-traces"):
+            for flag in ("--max-samples", "--max-steps", "--coverage-traces", "--timeout", "--verify-timeout", "--n-traces"):
                 res = run_cmd([str(BIN), "check", str(spec), flag, "0"], cwd=Path(tmp))
                 self.assertNotEqual(res.returncode, 0, f"{flag} 0 must fail")
 
@@ -449,6 +451,181 @@ class TestQuintVerifyPlugin(unittest.TestCase):
             self.assertEqual(res_nogit_json.returncode, 0, res_nogit_json.stderr + res_nogit_json.stdout)
             nogit_payload = json.loads(res_nogit_json.stdout)
             self.assertIsNone(nogit_payload["gitCommit"])
+
+    def test_assumes_annotations_rendered_in_markdown_and_json(self):
+        spec_text = """module assumed_spec {
+  var count: int
+  action init = all { count' = 0 }
+  action inc = all { count < 5, count' = count + 1 }
+  action step = any { inc }
+  // @assumes excludes same-value ABA recycle (no backend version field)
+  invariant inBounds = count >= 0 and count <= 5
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "assumed_spec.qnt"
+            spec.write_text(spec_text, encoding="utf-8")
+
+            res_md = run_cmd(
+                [str(BIN), "check", str(spec), "--max-samples", "500", "--coverage-traces", "15", "--markdown"],
+                cwd=Path(tmp),
+            )
+            self.assertEqual(res_md.returncode, 0, res_md.stderr + res_md.stdout)
+            self.assertIn("[assumes: excludes same-value ABA recycle", res_md.stdout)
+            self.assertIn("| `inBounds` | SAMPLED PASS (with assumptions) |", res_md.stdout)
+            self.assertIn("assumes: excludes same-value ABA recycle", res_md.stdout)
+
+            res_json = run_cmd(
+                [str(BIN), "check", str(spec), "--max-samples", "500", "--coverage-traces", "15", "--json"],
+                cwd=Path(tmp),
+            )
+            self.assertEqual(res_json.returncode, 0, res_json.stderr + res_json.stdout)
+            payload = json.loads(res_json.stdout)
+            self.assertTrue(payload["ok"])
+            inv = payload["invariants"][0]
+            self.assertEqual(inv["status"], "sampled_pass")
+            self.assertEqual(inv["assumptions"], ["excludes same-value ABA recycle (no backend version field)"])
+
+    def test_exhaustive_distinguishes_unproved_timeout_and_violation(self):
+        spec_text = """module single_inv {
+  var count: int
+  action init = all { count' = 0 }
+  action inc = all { count' = count + 1 }
+  action step = any { inc }
+  invariant nonNeg = count >= 0
+}
+"""
+        if str(SKILL_SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SKILL_SCRIPTS))
+        import quint_verify as qv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "single_inv.qnt"
+            spec.write_text(spec_text, encoding="utf-8")
+
+            def run_mocked(verify_mode, use_json=False, use_markdown=False):
+                def fake_run(cmd, cwd, timeout):
+                    sub = cmd[1] if len(cmd) > 1 else ""
+                    if sub == "typecheck":
+                        return 0, "", "", False
+                    if sub == "run":
+                        if "--out-itf" in cmd:
+                            out_pattern = cmd[cmd.index("--out-itf") + 1]
+                            if "{seq}" in out_pattern:
+                                cov_file = Path(out_pattern.replace("{seq}", "0"))
+                                cov_file.write_text(
+                                    json.dumps(
+                                        {
+                                            "states": [
+                                                {"count": {"#bigint": "0"}},
+                                                {"mbt::actionTaken": "inc", "count": {"#bigint": "1"}},
+                                            ]
+                                        }
+                                    ),
+                                    encoding="utf-8",
+                                )
+                        return 0, "", "", False
+                    if sub == "verify":
+                        out_json = Path(cmd[cmd.index("--out") + 1]) if "--out" in cmd else None
+                        out_itf = Path(cmd[cmd.index("--out-itf") + 1]) if "--out-itf" in cmd else None
+                        if verify_mode == "timeout":
+                            return 124, "", "Command timed out after 300s", True
+                        if verify_mode == "failure":
+                            if out_json:
+                                out_json.write_text(
+                                    json.dumps({"status": "failure", "message": "Veil compilation failed"}),
+                                    encoding="utf-8",
+                                )
+                            return 1, "", "error: Veil compilation failed", False
+                        if verify_mode == "violation":
+                            if out_json:
+                                out_json.write_text(
+                                    json.dumps({"status": "violation", "message": "Invariant violated"}),
+                                    encoding="utf-8",
+                                )
+                            if out_itf:
+                                out_itf.write_text(
+                                    json.dumps(
+                                        {
+                                            "states": [
+                                                {"count": {"#bigint": "0"}},
+                                                {"mbt::actionTaken": "inc", "count": {"#bigint": "-1"}},
+                                            ]
+                                        }
+                                    ),
+                                    encoding="utf-8",
+                                )
+                            return 1, "[violation] Found an issue", "", False
+                        return 0, "[ok] No violation found", "", False
+                    return 0, "", "", False
+
+                argv = [
+                    "check",
+                    str(spec),
+                    "--exhaustive",
+                    "--verify-backend",
+                    "veil",
+                    "--max-samples",
+                    "500",
+                    "--coverage-traces",
+                    "10",
+                ]
+                if use_json:
+                    argv.append("--json")
+                if use_markdown:
+                    argv.append("--markdown")
+                args = qv.build_parser().parse_args(argv)
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with mock.patch.object(qv, "resolve_quint_binary", return_value="/mock/quint"), \
+                     mock.patch.object(qv, "resolve_lean_binary", return_value="/mock/lake"), \
+                     mock.patch.object(qv, "run_subprocess", side_effect=fake_run), \
+                     contextlib.redirect_stdout(out_buf), \
+                     contextlib.redirect_stderr(err_buf):
+                    rc = qv.cmd_check(args)
+                return rc, out_buf.getvalue(), err_buf.getvalue()
+
+            # 1. Timeout -> UNPROVED (not VIOLATED)
+            rc, out, err = run_mocked("timeout", use_json=True)
+            self.assertNotEqual(rc, 0)
+            p_to = json.loads(out)
+            self.assertFalse(p_to["ok"])
+            self.assertEqual(p_to["invariants"][0]["status"], "unproved")
+            self.assertIn("timed out", p_to["invariants"][0]["note"])
+            rc_md, out_md, _ = run_mocked("timeout", use_markdown=True)
+            self.assertNotEqual(rc_md, 0)
+            self.assertIn("| `nonNeg` | UNPROVED |", out_md)
+            self.assertNotIn("VIOLATED", out_md)
+
+            # 2. Backend failure -> UNPROVED with reason (not VIOLATED)
+            rc, out, _ = run_mocked("failure", use_json=True)
+            self.assertNotEqual(rc, 0)
+            p_fail = json.loads(out)
+            self.assertEqual(p_fail["invariants"][0]["status"], "unproved")
+            self.assertIn("Veil compilation failed", p_fail["invariants"][0]["note"])
+            _, out_md, _ = run_mocked("failure", use_markdown=True)
+            self.assertIn("| `nonNeg` | UNPROVED |", out_md)
+            self.assertIn("Veil compilation failed", out_md)
+            self.assertNotIn("VIOLATED", out_md)
+
+            # 3. Genuine violation -> VIOLATED with decoded ITF timeline
+            rc, out, _ = run_mocked("violation", use_json=True)
+            self.assertNotEqual(rc, 0)
+            p_viol = json.loads(out)
+            self.assertEqual(p_viol["invariants"][0]["status"], "violated")
+            self.assertGreater(len(p_viol["invariants"][0]["timeline"]), 0)
+            _, out_md, _ = run_mocked("violation", use_markdown=True)
+            self.assertIn("| `nonNeg` | VIOLATED |", out_md)
+
+            # 4. Exhaustive pass -> EXHAUSTIVE PASS
+            rc, out, _ = run_mocked("pass", use_json=True)
+            self.assertEqual(rc, 0)
+            p_ok = json.loads(out)
+            self.assertTrue(p_ok["ok"])
+            self.assertEqual(p_ok["invariants"][0]["status"], "exhaustive_pass")
+            rc_md, out_md, _ = run_mocked("pass", use_markdown=True)
+            self.assertEqual(rc_md, 0)
+            self.assertIn("| `nonNeg` | EXHAUSTIVE PASS |", out_md)
+            self.assertIn("all reachable states", out_md)
 
 
 if __name__ == "__main__":

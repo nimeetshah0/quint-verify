@@ -1,6 +1,6 @@
 {
   "name": "quint-verify",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Pre-PR Quint I/O, state-machine, and concurrency verification for async code, caches, webhooks, and multi-actor races.",
   "author": {
     "name": "Nimeet Shah",
